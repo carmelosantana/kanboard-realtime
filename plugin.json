@@ -1,0 +1,10 @@
+{
+    "name": "Realtime",
+    "description": "Live board updates and agent wake hints through the joist-events hub, without polling.",
+    "version": "0.1.0",
+    "author": "Carmelo Santana",
+    "license": "MIT",
+    "homepage": "https://github.com/carmelosantana/kanboard-plugins",
+    "kanboard_version": ">=1.2.49",
+    "php_version": ">=8.4"
+}
