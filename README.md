@@ -23,9 +23,11 @@ stream open: messages are queued during the request and sent after the response
 - A signed-in browser with the reusable CSRF token: the user's channel plus the
   `project:<id>` topics of their active projects (what `Assets/realtime.js` uses).
 
-A signed-in session wins over a Basic header. Bad tokens count towards the same lockout
-(`BRUTEFORCE_LOCKDOWN`, `BRUTEFORCE_LOCKDOWN_DURATION`) and IP captcha as the login form,
-and are logged with `error_log` for fail2ban; a good token resets the count.
+A signed-in session wins over a Basic header. A bad token is logged with `error_log` for
+fail2ban and throttled per IP (5) and per IP+username (3) within a 5-minute window, below
+Kanboard's `BRUTEFORCE_LOCKDOWN`; further attempts get 429 before the token is checked. It
+never touches Kanboard's account lock or IP captcha, so a stranger cannot lock a user out of
+the web login. A user already locked by the web login stays refused.
 
 The browser opens the stream with the ticket in the query string (`?ticket=…`), because
 `EventSource` and `WebSocket` cannot send headers. A ticket is single-use and short-lived,

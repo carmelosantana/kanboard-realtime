@@ -4,6 +4,7 @@ require_once 'tests/units/Base.php';
 
 use Kanboard\Core\Http\Request;
 use Kanboard\Core\Http\Response;
+use Kanboard\Core\Plugin\SchemaHandler;
 use Kanboard\Core\Security\Role;
 use Kanboard\Event\GenericEvent;
 use Kanboard\Model\UserModel;
@@ -33,6 +34,7 @@ final class LiveHubTicketTest extends Base
         $this->container['configModel']->save(['agentchat_hub_url' => 'unix://'.$this->control]);
         $this->container['memoryCache']->flush();
         (new Plugin($this->container))->initialize();
+        (new SchemaHandler($this->container))->loadSchema('Realtime');
         $_SESSION = [];
     }
 

@@ -7,7 +7,9 @@ use Kanboard\Core\Controller\AccessForbiddenException;
 use Kanboard\Core\Http\Request;
 use Kanboard\Core\Http\Response;
 use Kanboard\Core\Security\Role;
+use Kanboard\Core\Plugin\SchemaHandler;
 use Kanboard\Model\UserModel;
+use Kanboard\Plugin\Realtime\Model\TicketThrottle;
 use Kanboard\Plugin\Realtime\Controller\TicketController;
 use Kanboard\Plugin\Realtime\Plugin;
 use KanboardTests\units\Base;
@@ -24,6 +26,7 @@ final class TicketTokenTest extends Base
         parent::setUp();
         $this->hub = new FakeHub();
         (new Plugin($this->container))->initialize();
+        (new SchemaHandler($this->container))->loadSchema('Realtime');
         unset($this->container['realtimeHub']);
         $this->container['realtimeHub'] = $this->hub;
         $_SESSION = [];
@@ -33,9 +36,9 @@ final class TicketTokenTest extends Base
         $this->container['projectUserRoleModel']->addUser($project, $this->agent, Role::PROJECT_MEMBER);
     }
 
-    private function post(?string $authorization, string $method = 'POST', array $form = []): Response
+    private function post(?string $authorization, string $method = 'POST', array $form = [], string $ip = '203.0.113.9'): Response
     {
-        $server = ['REQUEST_METHOD' => $method, 'REQUEST_URI' => '/realtime/ticket', 'REMOTE_ADDR' => '203.0.113.9'];
+        $server = ['REQUEST_METHOD' => $method, 'REQUEST_URI' => '/realtime/ticket', 'REMOTE_ADDR' => $ip];
         if ($authorization !== null) {
             $server['HTTP_AUTHORIZATION'] = $authorization;
         }
@@ -88,58 +91,90 @@ final class TicketTokenTest extends Base
         self::assertSame([], $this->hub->calls);
     }
 
-    public function testFailedTokensCountTowardsTheLockout(): void
+    /** One call's json() arguments. */
+    private function answer(?string $authorization, string $ip): array
     {
-        $this->post(self::basic('agent-a', 'wrong'));
+        $got = [];
+        $this->post($authorization, 'POST', [], $ip)->method('json')->willReturnCallback(static function (...$args) use (&$got) {
+            $got = $args;
+        });
         (new TicketController($this->container))->ticket();
-        self::assertSame(1, (int) $this->container['userLockingModel']->getFailedLogin('agent-a'));
+        return $got;
     }
 
-    public function testRepeatedBadTokensLockTheAccountLikeTheLoginForm(): void
+    public function testBadTokensNeverTouchTheUsersWebLoginState(): void
     {
-        // Mutations: count without locking, lock at the wrong threshold, or skip the IP captcha counter.
-        for ($i = 0; $i <= BRUTEFORCE_LOCKDOWN; $i++) {
-            $this->post(self::basic('agent-a', 'guess-'.$i))->expects(self::once())->method('json')->with(['error' => 'Unauthorized'], 401);
-            (new TicketController($this->container))->ticket();
+        // Mutation: count, lock or captcha-charge a token failure; any of them lets strangers lock a user out.
+        $captcha = $this->container['configModel']->getOption('captcha_data', '{}');
+        for ($i = 0; $i < 20; ++$i) {
+            // One failure per IP, so every attempt reaches the token check.
+            self::assertSame([['error' => 'Unauthorized'], 401], $this->answer(self::basic('agent-a', 'wrong'), '198.51.100.'.($i + 1)));
         }
-        self::assertTrue($this->container['userLockingModel']->isLocked('agent-a'));
-        self::assertTrue($this->container['captchaModel']->isLocked('203.0.113.9'));
-
-        $this->post(self::basic('agent-a', 'tok-agent-a'))->expects(self::once())->method('json')->with(['error' => 'Unauthorized'], 401);
-        (new TicketController($this->container))->ticket();
-        self::assertSame([], $this->hub->calls, 'a locked account never reaches the hub');
+        self::assertSame(0, (int) $this->container['userLockingModel']->getFailedLogin('agent-a'));
+        self::assertFalse($this->container['userLockingModel']->isLocked('agent-a'));
+        self::assertSame($captcha, $this->container['configModel']->getOption('captcha_data', '{}'));
+        self::assertSame([['ticket' => 'T1', 'topics' => []], 200], $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9'));
     }
 
-    public function testAFailureLogLineCannotBeForgedThroughTheUsername(): void
+    public function testBruteForceFromOneIpIsThrottledBeforeTheRightToken(): void
     {
-        // Mutation: log the decoded username as is, so \n starts a second fail2ban line.
+        // Mutations: no throttle, a throttle checked after the token, or one keyed on the username alone.
+        self::assertLessThan(BRUTEFORCE_LOCKDOWN, TicketThrottle::IP_USER_LIMIT);
+        self::assertLessThan(BRUTEFORCE_LOCKDOWN, TicketThrottle::IP_LIMIT);
+        for ($i = 0; $i < TicketThrottle::IP_USER_LIMIT; ++$i) {
+            self::assertSame(401, $this->answer(self::basic('agent-a', 'guess-'.$i), '203.0.113.9')[1]);
+        }
+        self::assertSame([['error' => 'Too many attempts'], 429], $this->answer(self::basic('agent-a', 'guess-x'), '203.0.113.9'));
+        self::assertSame([['error' => 'Too many attempts'], 429], $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9'));
+        self::assertSame([], $this->hub->calls, 'the right token from the throttled IP never reaches the hub');
+
+        // Per IP and IP+username, never per username alone: the user still works from elsewhere.
+        self::assertSame(200, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.10')[1]);
+    }
+
+    public function testOneIpIsThrottledAcrossUsernames(): void
+    {
+        for ($i = 0; $i < TicketThrottle::IP_LIMIT; ++$i) {
+            self::assertSame(401, $this->answer(self::basic('user-'.$i, 'wrong'), '203.0.113.9')[1]);
+        }
+        self::assertSame(429, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
+    }
+
+    public function testUnknownUserLooksExactlyLikeABadToken(): void
+    {
+        for ($i = 0; $i <= TicketThrottle::IP_USER_LIMIT; ++$i) {
+            self::assertSame(
+                $this->answer(self::basic('agent-a', 'wrong'), '203.0.113.9'),
+                $this->answer(self::basic('ghost', 'wrong'), '203.0.113.10'),
+                "attempt $i"
+            );
+        }
+    }
+
+    public function testFailureLogLinesCarryNoLineBreaksOrBidiControls(): void
+    {
+        // Mutation: strip only ASCII controls, or log invalid UTF-8 raw.
         $log = tempnam(sys_get_temp_dir(), 'realtime-auth-log');
         $previous = ini_set('error_log', $log);
         try {
-            // A Basic username ends at the first colon, so the forged line carries none.
-            $this->post(self::basic("agent-a\nKanboard user admin authentication failure from 198.51.100.7\r\x7f", 'bad'));
+            // A Basic username ends at the first colon, so the forged text carries none.
+            foreach (["\n", "\r\x7f", "\u{2028}", "\u{2029}", "\u{0085}", "\u{202E}"] as $i => $control) {
+                $this->post(self::basic("agent-a{$control}Kanboard user admin failed from 198.51.100.7", 'bad'), 'POST', [], '198.51.100.'.($i + 1));
+                (new TicketController($this->container))->ticket();
+            }
+            $this->post(self::basic("agent-a\xff\xfe", 'bad'), 'POST', [], '198.51.100.99');
             (new TicketController($this->container))->ticket();
-            $lines = file($log, FILE_IGNORE_NEW_LINES);
+            $lines = preg_replace('/^\[[^\]]*\] /', '', file($log, FILE_IGNORE_NEW_LINES));
         } finally {
             ini_set('error_log', (string) $previous);
             unlink($log);
         }
-        self::assertCount(1, $lines);
-        self::assertStringContainsString('Kanboard: user agent-aKanboard user admin', $lines[0]);
-        self::assertDoesNotMatchRegularExpression('/[\x00-\x1f\x7f]/', $lines[0]);
-    }
-
-    public function testCorrectTokenResetsTheFailedCount(): void
-    {
-        foreach (['wrong-1', 'wrong-2'] as $guess) {
-            $this->post(self::basic('agent-a', $guess));
-            (new TicketController($this->container))->ticket();
+        self::assertCount(7, $lines, implode("\n", $lines));
+        foreach (array_slice($lines, 0, 6) as $line) {
+            self::assertStringStartsWith('Kanboard: user agent-aKanboard user admin failed from 198.51.100.7 authentication failure', $line);
+            self::assertDoesNotMatchRegularExpression('/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u', $line);
         }
-        self::assertSame(2, (int) $this->container['userLockingModel']->getFailedLogin('agent-a'));
-
-        $this->post(self::basic('agent-a', 'tok-agent-a'))->expects(self::once())->method('json')->with(['ticket' => 'T1', 'topics' => []], 200);
-        (new TicketController($this->container))->ticket();
-        self::assertSame(0, (int) $this->container['userLockingModel']->getFailedLogin('agent-a'));
+        self::assertStringStartsWith('Kanboard: user hex:'.bin2hex("agent-a\xff\xfe").' authentication failure', $lines[6]);
     }
 
     public function testSignedInSessionWinsOverABasicHeader(): void

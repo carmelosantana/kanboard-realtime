@@ -5,6 +5,7 @@ namespace Kanboard\Plugin\Realtime\Controller;
 use Kanboard\Controller\BaseController;
 use Kanboard\Core\Controller\AccessForbiddenException;
 use Kanboard\Model\UserModel;
+use Kanboard\Plugin\Realtime\Model\TicketThrottle;
 
 /**
  * POST /realtime/ticket mints a single-use joist-events stream ticket.
@@ -14,8 +15,8 @@ use Kanboard\Model\UserModel;
  * - From a signed-in browser with the reusable CSRF token: a ticket for the user's channel
  *   plus the "project:<id>" topics of their active projects (live board updates).
  *
- * Bad tokens count towards the same lockout and IP captcha as the login form, and a good
- * one resets the user's count. A signed-in session wins over a header (a site behind a Basic-auth proxy keeps working).
+ * Bad tokens are throttled per IP and IP+username (TicketThrottle), never through Kanboard's
+ * account lock. A signed-in session wins over a header (a site behind a Basic-auth proxy keeps working).
  * The route is public so token callers reach it; this controller does its own checks.
  */
 final class TicketController extends BaseController
@@ -28,12 +29,7 @@ final class TicketController extends BaseController
             throw new AccessForbiddenException();
         }
         if (!$this->userSession->isLogged()) {
-            $user = $this->tokenUser(trim((string) $this->request->getHeader('Authorization')));
-            if ($user === null) {
-                $this->response->json(['error' => 'Unauthorized'], 401);
-                return;
-            }
-            $this->mint((int) $user['id'], (string) $user['role'], []);
+            $this->tokenTicket(trim((string) $this->request->getHeader('Authorization')));
             return;
         }
 
@@ -57,19 +53,28 @@ final class TicketController extends BaseController
         $this->response->withHeader('Cache-Control', 'no-store')->json(['ticket' => $result['ticket'], 'topics' => $topics], 200);
     }
 
-    /** The user a Basic personal-token header names, the way Kanboard's API checks it. */
-    private function tokenUser(string $authorization): ?array
+    /**
+     * A ticket for the user a Basic personal-token header names, the way Kanboard's API checks it. A bad token
+     * is logged for fail2ban and charged to TicketThrottle, never to Kanboard's account lock or IP captcha
+     * (strangers could otherwise lock anyone out of the web login). A web-locked user stays refused.
+     */
+    private function tokenTicket(string $authorization): void
     {
-        if (!preg_match('/^Basic\s+([A-Za-z0-9+\/=]+)$/D', $authorization, $match)) {
-            return null;
+        $credentials = self::credentials($authorization);
+        if ($credentials === null) {
+            $this->response->json(['error' => 'Unauthorized'], 401);
+            return;
         }
-        $pair = base64_decode($match[1], true);
-        if ($pair === false || !str_contains($pair, ':')) {
-            return null;
+        [$username, $token] = $credentials;
+        $ipAddress = $this->request->getIpAddress();
+        $throttle = new TicketThrottle($this->db->getConnection());
+        if ($throttle->blocked($ipAddress, $username)) {
+            $this->response->withHeader('Retry-After', (string) TicketThrottle::WINDOW)->json(['error' => 'Too many attempts'], 429);
+            return;
         }
-        [$username, $token] = explode(':', $pair, 2);
-        if ($username === '' || $token === '' || $this->userLockingModel->isLocked($username)) {
-            return null;
+        if ($this->userLockingModel->isLocked($username)) {
+            $this->response->json(['error' => 'Unauthorized'], 401);
+            return;
         }
         $user = $this->db->table(UserModel::TABLE)
             ->columns('id', 'role')
@@ -79,23 +84,34 @@ final class TicketController extends BaseController
             ->eq('is_active', 1)
             ->findOne();
         if (empty($user)) {
-            $this->failed($username);
-            return null;
+            error_log('Kanboard: user '.self::loggable($username).' authentication failure with IP address: '.$ipAddress);
+            $throttle->fail($ipAddress, $username);
+            $this->response->json(['error' => 'Unauthorized'], 401);
+            return;
         }
-        $this->userLockingModel->resetFailedLogin($username);
-        return $user;
+        $this->mint((int) $user['id'], (string) $user['role'], []);
     }
 
-    /** What Kanboard's AuthSubscriber::onLoginFailure does for the login form. */
-    private function failed(string $username): void
+    /** @return array{string, string}|null */
+    private static function credentials(string $authorization): ?array
     {
-        $ipAddress = $this->request->getIpAddress();
-        $this->captchaModel->incrementFailedLogin($ipAddress);
-        // Logged for fail2ban, like the login form. Control characters are stripped so a username cannot forge a line.
-        error_log('Kanboard: user '.preg_replace('/[\x00-\x1f\x7f]/', '', $username).' authentication failure with IP address: '.$ipAddress);
-        $this->userLockingModel->incrementFailedLogin($username);
-        if ($this->userLockingModel->getFailedLogin($username) > BRUTEFORCE_LOCKDOWN) {
-            $this->userLockingModel->lock($username, BRUTEFORCE_LOCKDOWN_DURATION);
+        if (!preg_match('/^Basic\s+([A-Za-z0-9+\/=]+)$/D', $authorization, $match)) {
+            return null;
         }
+        $pair = base64_decode($match[1], true);
+        if ($pair === false || !str_contains($pair, ':')) {
+            return null;
+        }
+        [$username, $token] = explode(':', $pair, 2);
+        return $username === '' || $token === '' ? null : [$username, $token];
+    }
+
+    /** A username with no control, format or line/paragraph separator characters; invalid UTF-8 as hex. */
+    private static function loggable(string $username): string
+    {
+        if (!mb_check_encoding($username, 'UTF-8')) {
+            return 'hex:'.bin2hex($username);
+        }
+        return (string) preg_replace('/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u', '', $username);
     }
 }
