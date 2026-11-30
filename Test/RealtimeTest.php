@@ -169,6 +169,10 @@ final class RealtimeTest extends Base
 
     public function testClientTest(): void
     {
+        exec('command -v node', $found, $missing);
+        if ($missing !== 0) {
+            self::markTestSkipped('node is not on PATH: Assets/realtime.js tests need Node.js');
+        }
         exec('node '.escapeshellarg(__DIR__.'/realtime.test.js').' 2>&1', $output, $status);
         self::assertSame(0, $status, implode("\n", $output));
     }

@@ -75,7 +75,9 @@ final class TicketController extends BaseController
             $this->response->withHeader('Retry-After', (string) TicketThrottle::WINDOW)->json(['error' => 'Too many attempts'], 429);
             return;
         }
-        $user = $this->userLockingModel->isLocked($username) ? null : $this->db->table(UserModel::TABLE)
+        // Credentials that are not UTF-8 match no account and must not reach the database (Postgres rejects them).
+        $usable = mb_check_encoding($username, 'UTF-8') && mb_check_encoding($token, 'UTF-8');
+        $user = !$usable || $this->userLockingModel->isLocked($username) ? null : $this->db->table(UserModel::TABLE)
             ->columns('id', 'role')
             ->eq('username', $username)
             ->eq('api_access_token', $token)

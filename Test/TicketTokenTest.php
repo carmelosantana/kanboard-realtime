@@ -256,6 +256,20 @@ final class TicketTokenTest extends Base
         self::assertSame([[401, 401, 401, 429], [401, 401, 401, 429]], $answers, 'same answers whether the user exists or not');
     }
 
+    public function testUsernamesAndTokensThatAreNotUtf8AreUnknownUsers(): void
+    {
+        // Postgres rejects invalid UTF-8 in a query parameter, so such a name must never reach the database: it
+        // answers exactly like any unknown user (401 until the limit, then 429) and a bad-UTF-8 token is a bad token.
+        for ($i = 0; $i <= TicketThrottle::IP_USER_LIMIT; ++$i) {
+            $invalid = $this->answer(self::basic("agent-a\xff\xfe", 'wrong'), '203.0.113.9');
+            self::assertSame($this->answer(self::basic('ghost', 'wrong'), '203.0.113.10'), $invalid, "attempt $i");
+            self::assertSame($i < TicketThrottle::IP_USER_LIMIT ? 401 : 429, $invalid[1]);
+        }
+        self::assertSame(401, $this->answer(self::basic('agent-a', "\xff\xfe"), '203.0.113.11')[1]);
+        self::assertSame(200, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.11')[1]);
+        self::assertSame([['/v1/tickets', ['user' => 'kb:'.$this->agent, 'role' => 'app-user', 'topics' => []], 1000]], $this->hub->calls);
+    }
+
     public function testUnknownUserLooksExactlyLikeABadToken(): void
     {
         for ($i = 0; $i <= TicketThrottle::IP_USER_LIMIT; ++$i) {
