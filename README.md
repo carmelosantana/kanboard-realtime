@@ -23,11 +23,13 @@ stream open: messages are queued during the request and sent after the response
 - A signed-in browser with the reusable CSRF token: the user's channel plus the
   `project:<id>` topics of their active projects (what `Assets/realtime.js` uses).
 
-A signed-in session wins over a Basic header. Each token attempt is charged before the token
-is checked, per IP (5) and per IP+username (3) within a 5-minute window, below Kanboard's
-`BRUTEFORCE_LOCKDOWN`; over the limit it gets 429 untested. A valid token gives its charge
-back, so the budget counts wrong guesses. A bad token is logged with `error_log` for fail2ban.
-Nothing touches Kanboard's account lock or IP captcha, so a stranger cannot lock a user out
+A signed-in session wins over a Basic header. Each token attempt reserves a slot per IP and
+per IP+username before the token is checked. It gets 429 untested once committed failures
+reach the limit (3 per IP+username, 5 per IP, in a 5-minute window, below Kanboard's
+`BRUTEFORCE_LOCKDOWN`) or once 8 attempts per IP+username (16 per IP) are being verified. A
+bad token commits a failure; a valid one just ends its reservation, so parallel valid calls
+never refuse each other. A reservation whose request died lapses after 30 seconds. A bad
+token is logged with `error_log` for fail2ban. Nothing touches Kanboard's account lock or IP captcha, so a stranger cannot lock a user out
 of the web login. A user already locked by the web login is refused through the same path
 as a bad token. The username part of a bucket is the stored name, NFKC and case folded.
 

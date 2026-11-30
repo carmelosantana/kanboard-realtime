@@ -157,25 +157,57 @@ final class TicketTokenTest extends Base
         self::assertSame(429, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
     }
 
-    public function testAttemptsAreChargedBeforeTheTokenIsChecked(): void
+    private function throttle(): TicketThrottle
     {
-        // A burst: the limit's worth already charged and still being verified. The next one, even with the
-        // right token, is refused before verification. Mutation: check, verify, then charge.
-        $throttle = new TicketThrottle($this->container['db']->getConnection());
-        for ($i = 0; $i < TicketThrottle::IP_USER_LIMIT; ++$i) {
-            self::assertTrue($throttle->charge('203.0.113.9', 'agent-a'));
+        return new TicketThrottle($this->container['db']->getConnection());
+    }
+
+    public function testParallelValidCallsAreNeverRefused(): void
+    {
+        // Six attempts reserved at once, none verified yet: a seventh valid call still gets its ticket.
+        // Mutation: count in-flight attempts as failures, which refused the fourth parallel valid call.
+        $held = [];
+        for ($i = 0; $i < 6; ++$i) {
+            $held[] = $this->throttle()->reserve('203.0.113.9', 'agent-a');
+        }
+        self::assertNotContains(null, $held);
+        self::assertSame(200, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
+        foreach ($held as $reservation) {
+            $this->throttle()->release($reservation);
+        }
+        for ($i = 0; $i < 6; ++$i) {
+            self::assertSame(200, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
+        }
+    }
+
+    public function testABurstOfBadTokensIsCappedThenRefused(): void
+    {
+        // Twenty attempts reserved at once: at most limit + in-flight cap reach verification, and once they
+        // commit as failures the next attempt is refused. Mutation: check committed failures only.
+        $admitted = [];
+        for ($i = 0; $i < 20; ++$i) {
+            $reservation = $this->throttle()->reserve('203.0.113.9', 'agent-a');
+            if ($reservation !== null) {
+                $admitted[] = $reservation;
+            }
+        }
+        self::assertLessThanOrEqual(TicketThrottle::IP_USER_LIMIT + TicketThrottle::IP_USER_IN_FLIGHT, count($admitted));
+        self::assertGreaterThanOrEqual(TicketThrottle::IP_USER_LIMIT, count($admitted));
+        foreach ($admitted as $reservation) {
+            $this->throttle()->fail($reservation);
         }
         self::assertSame(429, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
         self::assertSame([], $this->hub->calls);
     }
 
-    public function testConcurrentChargesAdmitAtMostTheLimit(): void
+    public function testCrashedReservationsExpire(): void
     {
-        $admitted = 0;
-        for ($i = 0; $i < 20; ++$i) {
-            $admitted += (new TicketThrottle($this->container['db']->getConnection()))->charge('203.0.113.9', 'someone') ? 1 : 0;
+        for ($i = 0; $i < TicketThrottle::IP_USER_IN_FLIGHT; ++$i) {
+            self::assertNotNull($this->throttle()->reserve('203.0.113.9', 'agent-a'));
         }
-        self::assertSame(TicketThrottle::IP_USER_LIMIT, $admitted);
+        self::assertNull($this->throttle()->reserve('203.0.113.9', 'agent-a'), 'in-flight cap reached');
+        $this->container['db']->table('realtime_auth_reservations')->update(['expires_at' => time() - 1]);
+        self::assertSame(200, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
     }
 
     public function testSuccessfulTicketsDoNotUseTheBudget(): void

@@ -69,8 +69,9 @@ final class TicketController extends BaseController
         [$username, $token] = $credentials;
         $ipAddress = ClientIp::fromRequest($this->request) ?? '';
         $throttle = new TicketThrottle($this->db->getConnection());
-        // Charged before the token is checked; a web-locked user goes through the same path as a bad token.
-        if (!$throttle->charge($ipAddress, $username)) {
+        // Reserved before the token is checked; a web-locked user goes through the same path as a bad token.
+        $reservation = $throttle->reserve($ipAddress, $username);
+        if ($reservation === null) {
             $this->response->withHeader('Retry-After', (string) TicketThrottle::WINDOW)->json(['error' => 'Too many attempts'], 429);
             return;
         }
@@ -82,11 +83,12 @@ final class TicketController extends BaseController
             ->eq('is_active', 1)
             ->findOne();
         if (empty($user)) {
+            $throttle->fail($reservation);
             error_log('Kanboard: user '.self::loggable($username).' authentication failure with IP address: '.($ipAddress ?: 'Unknown'));
             $this->response->json(['error' => 'Unauthorized'], 401);
             return;
         }
-        $throttle->refund($ipAddress, $username);
+        $throttle->release($reservation);
         $this->mint((int) $user['id'], (string) $user['role'], []);
     }
 
