@@ -33,14 +33,14 @@ final class TicketTokenTest extends Base
         $this->container['projectUserRoleModel']->addUser($project, $this->agent, Role::PROJECT_MEMBER);
     }
 
-    private function post(?string $authorization, string $method = 'POST'): Response
+    private function post(?string $authorization, string $method = 'POST', array $form = []): Response
     {
-        $server = ['REQUEST_METHOD' => $method, 'REQUEST_URI' => '/realtime/ticket'];
+        $server = ['REQUEST_METHOD' => $method, 'REQUEST_URI' => '/realtime/ticket', 'REMOTE_ADDR' => '203.0.113.9'];
         if ($authorization !== null) {
             $server['HTTP_AUTHORIZATION'] = $authorization;
         }
         unset($this->container['request'], $this->container['response']);
-        $this->container['request'] = new Request($this->container, $server, [], []);
+        $this->container['request'] = new Request($this->container, $server, [], $form);
         $this->container['response'] = $this->createMock(Response::class);
         $this->container['response']->method('withHeader')->willReturnSelf();
         return $this->container['response'];
@@ -93,6 +93,47 @@ final class TicketTokenTest extends Base
         $this->post(self::basic('agent-a', 'wrong'));
         (new TicketController($this->container))->ticket();
         self::assertSame(1, (int) $this->container['userLockingModel']->getFailedLogin('agent-a'));
+    }
+
+    public function testRepeatedBadTokensLockTheAccountLikeTheLoginForm(): void
+    {
+        // Mutations: count without locking, lock at the wrong threshold, or skip the IP captcha counter.
+        for ($i = 0; $i <= BRUTEFORCE_LOCKDOWN; $i++) {
+            $this->post(self::basic('agent-a', 'guess-'.$i))->expects(self::once())->method('json')->with(['error' => 'Unauthorized'], 401);
+            (new TicketController($this->container))->ticket();
+        }
+        self::assertTrue($this->container['userLockingModel']->isLocked('agent-a'));
+        self::assertTrue($this->container['captchaModel']->isLocked('203.0.113.9'));
+
+        $this->post(self::basic('agent-a', 'tok-agent-a'))->expects(self::once())->method('json')->with(['error' => 'Unauthorized'], 401);
+        (new TicketController($this->container))->ticket();
+        self::assertSame([], $this->hub->calls, 'a locked account never reaches the hub');
+    }
+
+    public function testCorrectTokenResetsTheFailedCount(): void
+    {
+        foreach (['wrong-1', 'wrong-2'] as $guess) {
+            $this->post(self::basic('agent-a', $guess));
+            (new TicketController($this->container))->ticket();
+        }
+        self::assertSame(2, (int) $this->container['userLockingModel']->getFailedLogin('agent-a'));
+
+        $this->post(self::basic('agent-a', 'tok-agent-a'))->expects(self::once())->method('json')->with(['ticket' => 'T1', 'topics' => []], 200);
+        (new TicketController($this->container))->ticket();
+        self::assertSame(0, (int) $this->container['userLockingModel']->getFailedLogin('agent-a'));
+    }
+
+    public function testSignedInSessionWinsOverABasicHeader(): void
+    {
+        // Mutation: check the header first and mint for the token's user.
+        $browser = (int) (new UserModel($this->container))->create(['username' => 'browser-b', 'role' => Role::APP_USER]);
+        $_SESSION['user'] = $this->container['userModel']->getById($browser);
+        $csrf = $this->container['token']->getReusableCSRFToken();
+
+        $this->post(self::basic('agent-a', 'tok-agent-a'), 'POST', ['csrf_token' => $csrf])
+            ->expects(self::once())->method('json')->with(['ticket' => 'T1', 'topics' => []], 200);
+        (new TicketController($this->container))->ticket();
+        self::assertSame('kb:'.$browser, $this->hub->calls[0][1]['user']);
     }
 
     public function testGetIsRefused(): void

@@ -14,7 +14,8 @@ use Kanboard\Model\UserModel;
  * - From a signed-in browser with the reusable CSRF token: a ticket for the user's channel
  *   plus the "project:<id>" topics of their active projects (live board updates).
  *
- * A signed-in session wins over a header (a site behind a Basic-auth proxy keeps working).
+ * Bad tokens count towards the same lockout and IP captcha as the login form, and a good
+ * one resets the user's count. A signed-in session wins over a header (a site behind a Basic-auth proxy keeps working).
  * The route is public so token callers reach it; this controller does its own checks.
  */
 final class TicketController extends BaseController
@@ -78,9 +79,23 @@ final class TicketController extends BaseController
             ->eq('is_active', 1)
             ->findOne();
         if (empty($user)) {
-            $this->userLockingModel->incrementFailedLogin($username);
+            $this->failed($username);
             return null;
         }
+        $this->userLockingModel->resetFailedLogin($username);
         return $user;
+    }
+
+    /** What Kanboard's AuthSubscriber::onLoginFailure does for the login form. */
+    private function failed(string $username): void
+    {
+        $ipAddress = $this->request->getIpAddress();
+        $this->captchaModel->incrementFailedLogin($ipAddress);
+        // Logged for fail2ban, like the login form.
+        error_log('Kanboard: user '.$username.' authentication failure with IP address: '.$ipAddress);
+        $this->userLockingModel->incrementFailedLogin($username);
+        if ($this->userLockingModel->getFailedLogin($username) > BRUTEFORCE_LOCKDOWN) {
+            $this->userLockingModel->lock($username, BRUTEFORCE_LOCKDOWN_DURATION);
+        }
     }
 }
