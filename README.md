@@ -31,7 +31,7 @@ bad token commits a failure; a valid one just ends its reservation, so parallel 
 never refuse each other. A reservation whose request died lapses after 30 seconds. A bad
 token is logged with `error_log` for fail2ban. Nothing touches Kanboard's account lock or IP captcha, so a stranger cannot lock a user out
 of the web login. A user already locked by the web login is refused through the same path
-as a bad token. The username part of a bucket is the stored name, NFKC and case folded.
+as a bad token. The username part of a bucket comes from the input alone: accents stripped, NFKC, case folded.
 
 The client IP is `REMOTE_ADDR`. Behind a reverse proxy, list the proxies' CIDRs in
 `TRUSTED_PROXY_CIDRS` (a `config.php` constant or environment variable, comma-separated,

@@ -270,6 +270,63 @@ final class TicketTokenTest extends Base
         self::assertSame([['/v1/tickets', ['user' => 'kb:'.$this->agent, 'role' => 'app-user', 'topics' => []], 1000]], $this->hub->calls);
     }
 
+    public function testNulInCredentialsIsAnUnknownUserAndNeverReachesTheDatabase(): void
+    {
+        // Postgres rejects NUL in text parameters; mb_check_encoding accepts it. Mutation: check only the encoding.
+        for ($i = 0; $i <= TicketThrottle::IP_USER_LIMIT; ++$i) {
+            $nul = $this->answer(self::basic("agent-a\0x", 'wrong'), '203.0.113.9');
+            self::assertSame($this->answer(self::basic('ghost', 'wrong'), '203.0.113.10'), $nul, "attempt $i");
+            self::assertSame($i < TicketThrottle::IP_USER_LIMIT ? 401 : 429, $nul[1]);
+        }
+        $queries = $this->queriesDuring(fn () => self::assertSame(401, $this->answer(self::basic('agent-a', "tok\0en"), '203.0.113.11')[1]));
+        self::assertSame([], array_values(array_filter($queries, static fn (string $sql) => str_contains($sql, 'api_access_token'))));
+        self::assertSame(0, $this->container['db']->table('realtime_auth_reservations')->count(), 'the reservation was committed, not left to lapse');
+    }
+
+    public function testAccentVariantsShareABucketWhetherOrNotTheUserExists(): void
+    {
+        // A MySQL accent-insensitive collation matches "jose" to an account "josé". The key strips accents for
+        // every name and never looks at users. Mutation: substitute the stored username when a lookup finds one.
+        self::assertTrue((new ReflectionMethod(TicketThrottle::class, 'usernameKey'))->isStatic(), 'the key cannot query users');
+        $real = (int) (new UserModel($this->container))->create(['username' => "jos\u{e9}", 'role' => Role::APP_USER]);
+        $this->container['db']->table(UserModel::TABLE)->eq('id', $real)->update(['api_access_token' => 'tok-jose']);
+        $answers = [];
+        foreach ([['203.0.113.9', 'jose', self::basic("jos\u{e9}", 'tok-jose')], ['203.0.113.10', 'ghost', self::basic("gh\u{f6}st", 'x')]] as [$ip, $plain, $last]) {
+            $statuses = [];
+            for ($i = 0; $i < TicketThrottle::IP_USER_LIMIT; ++$i) {
+                $statuses[] = $this->answer(self::basic($plain, 'wrong'), $ip)[1];
+            }
+            $statuses[] = $this->answer($last, $ip)[1];
+            $answers[] = $statuses;
+        }
+        self::assertSame([[401, 401, 401, 429], [401, 401, 401, 429]], $answers);
+    }
+
+    public function testLockedUserStillRunsTheTokenLookup(): void
+    {
+        // Locked, unknown and wrong-token callers do the same database work. Mutation: check isLocked first.
+        $this->container['userLockingModel']->lock('agent-a', 15);
+        $queries = $this->queriesDuring(fn () => self::assertSame(401, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]));
+        self::assertNotEmpty(array_filter($queries, static fn (string $sql) => str_contains($sql, 'api_access_token')));
+    }
+
+    /** @return list<string> the PicoDb SQL run while $run ran */
+    private function queriesDuring(callable $run): array
+    {
+        $db = $this->container['db'];
+        $db->getStatementHandler()->withLogging();
+        $before = count($db->getLogMessages());
+        $log = tempnam(sys_get_temp_dir(), 'realtime-auth-log');
+        $previous = ini_set('error_log', $log);
+        try {
+            $run();
+            return array_map('strval', array_slice($db->getLogMessages(), $before));
+        } finally {
+            ini_set('error_log', (string) $previous);
+            unlink($log);
+        }
+    }
+
     public function testUnknownUserLooksExactlyLikeABadToken(): void
     {
         for ($i = 0; $i <= TicketThrottle::IP_USER_LIMIT; ++$i) {

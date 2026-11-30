@@ -75,15 +75,19 @@ final class TicketController extends BaseController
             $this->response->withHeader('Retry-After', (string) TicketThrottle::WINDOW)->json(['error' => 'Too many attempts'], 429);
             return;
         }
-        // Credentials that are not UTF-8 match no account and must not reach the database (Postgres rejects them).
-        $usable = mb_check_encoding($username, 'UTF-8') && mb_check_encoding($token, 'UTF-8');
-        $user = !$usable || $this->userLockingModel->isLocked($username) ? null : $this->db->table(UserModel::TABLE)
+        // Credentials the database cannot take (not UTF-8, or NUL) match no account and never reach it. The token
+        // lookup runs before the lock check, so locked, unknown and wrong-token callers do the same database work.
+        $usable = TicketThrottle::usable($username) && TicketThrottle::usable($token);
+        $user = !$usable ? null : $this->db->table(UserModel::TABLE)
             ->columns('id', 'role')
             ->eq('username', $username)
             ->eq('api_access_token', $token)
             ->notNull('api_access_token')
             ->eq('is_active', 1)
             ->findOne();
+        if (!empty($user) && $this->userLockingModel->isLocked($username)) {
+            $user = null;
+        }
         if (empty($user)) {
             $throttle->fail($reservation);
             error_log('Kanboard: user '.self::loggable($username).' authentication failure with IP address: '.($ipAddress ?: 'Unknown'));
