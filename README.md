@@ -23,12 +23,35 @@ stream open: messages are queued during the request and sent after the response
 - A signed-in browser with the reusable CSRF token: the user's channel plus the
   `project:<id>` topics of their active projects (what `Assets/realtime.js` uses).
 
+A signed-in session wins over a Basic header. Bad tokens count towards the same lockout
+(`BRUTEFORCE_LOCKDOWN`, `BRUTEFORCE_LOCKDOWN_DURATION`) and IP captcha as the login form,
+and are logged with `error_log` for fail2ban; a good token resets the count.
+
+The browser opens the stream with the ticket in the query string (`?ticket=…`), because
+`EventSource` and `WebSocket` cannot send headers. A ticket is single-use and short-lived,
+but it can still show up in reverse-proxy access logs.
+
 ## Settings
 
 | Key | Value |
 |---|---|
 | `agentchat_hub_url` | `unix:///run/joist-events/control.sock`, or `http(s)://…` for a proxy in front of the control socket. Empty: Realtime is off. |
-| `agentchat_hub_secret` | Sent as `Authorization: Bearer …` to the control URL (for a proxy that checks it). |
+| `agentchat_hub_secret` | Sent as `Authorization: Bearer …` to the control URL (for a proxy that checks it). Never sent over plain `http://` to a non-loopback host: such a hub is refused and logged once. |
+
+The 50 ms budget covers connect and transfer. A hostname hub also needs a DNS lookup, which
+curl cannot interrupt when PHP's curl uses the synchronous resolver, so a slow resolver can
+exceed it. Use the unix socket or an IP literal to keep the budget hard.
+
+## Server requirements
+
+Hub messages go out after the response only where PHP can finish the request early:
+PHP-FPM (`fastcgi_finish_request`) or FrankenPHP in classic mode (`frankenphp_finish_request`).
+Under mod_php, `php -S` or FrankenPHP worker mode there is no early finish: the shutdown
+function sends them inline, adding the flush time to the request, and a worker that never
+shuts down between requests may never send them.
+
+The flush is sequential: each queued message gets its own 50 ms budget, so a request that
+queues N messages to a dead hub spends up to N × 50 ms after the response.
 
 `REALTIME_STREAM_BASE` (default `/realtime`) is the path the reverse proxy sends to the hub's
 stream socket. Proxy only `/realtime/v1/*` there: `/realtime/ticket` is Kanboard's.
