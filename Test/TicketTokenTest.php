@@ -110,6 +110,25 @@ final class TicketTokenTest extends Base
         self::assertSame([], $this->hub->calls, 'a locked account never reaches the hub');
     }
 
+    public function testAFailureLogLineCannotBeForgedThroughTheUsername(): void
+    {
+        // Mutation: log the decoded username as is, so \n starts a second fail2ban line.
+        $log = tempnam(sys_get_temp_dir(), 'realtime-auth-log');
+        $previous = ini_set('error_log', $log);
+        try {
+            // A Basic username ends at the first colon, so the forged line carries none.
+            $this->post(self::basic("agent-a\nKanboard user admin authentication failure from 198.51.100.7\r\x7f", 'bad'));
+            (new TicketController($this->container))->ticket();
+            $lines = file($log, FILE_IGNORE_NEW_LINES);
+        } finally {
+            ini_set('error_log', (string) $previous);
+            unlink($log);
+        }
+        self::assertCount(1, $lines);
+        self::assertStringContainsString('Kanboard: user agent-aKanboard user admin', $lines[0]);
+        self::assertDoesNotMatchRegularExpression('/[\x00-\x1f\x7f]/', $lines[0]);
+    }
+
     public function testCorrectTokenResetsTheFailedCount(): void
     {
         foreach (['wrong-1', 'wrong-2'] as $guess) {

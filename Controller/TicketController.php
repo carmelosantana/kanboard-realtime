@@ -91,8 +91,8 @@ final class TicketController extends BaseController
     {
         $ipAddress = $this->request->getIpAddress();
         $this->captchaModel->incrementFailedLogin($ipAddress);
-        // Logged for fail2ban, like the login form.
-        error_log('Kanboard: user '.$username.' authentication failure with IP address: '.$ipAddress);
+        // Logged for fail2ban, like the login form. Control characters are stripped so a username cannot forge a line.
+        error_log('Kanboard: user '.preg_replace('/[\x00-\x1f\x7f]/', '', $username).' authentication failure with IP address: '.$ipAddress);
         $this->userLockingModel->incrementFailedLogin($username);
         if ($this->userLockingModel->getFailedLogin($username) > BRUTEFORCE_LOCKDOWN) {
             $this->userLockingModel->lock($username, BRUTEFORCE_LOCKDOWN_DURATION);
