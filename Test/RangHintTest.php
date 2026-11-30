@@ -67,6 +67,18 @@ final class RangHintTest extends Base
         self::assertSame(['kb:4', 'kb:9'], array_map(static fn ($c) => $c[1]['user'], $this->hub->calls));
     }
 
+    public function testUnconfiguredHubQueuesNoRangHint(): void
+    {
+        // Mutation: queue regardless and let the flush find no hub.
+        unset($this->container['realtimeHub']);
+        $this->container['realtimeHub'] = null;
+        $this->ring('project:7', [5]);
+        unset($this->container['realtimeHub']);
+        $this->container['realtimeHub'] = $this->hub;
+        $this->container['realtimePublisher']->flush();
+        self::assertSame([], $this->hub->calls);
+    }
+
     public function testMalformedRingsPublishNothing(): void
     {
         $this->ring('dm:1', [5]);

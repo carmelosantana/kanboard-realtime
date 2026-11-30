@@ -42,7 +42,7 @@ final class Plugin extends Base
     {
         $this->container['realtimeHub'] = static function ($c): ?HubClient {
             $url = (string) $c['configModel']->get('agentchat_hub_url', '');
-            return $url === '' ? null : new HubClient($url, (string) $c['configModel']->get('agentchat_hub_secret', ''));
+            return $url === '' ? null : new HubClient($url, (string) $c['configModel']->get('agentchat_hub_secret', ''), $c['logger']);
         };
         $this->container['realtimePublisher'] = static fn ($c) => new HubPublisher($c);
 
