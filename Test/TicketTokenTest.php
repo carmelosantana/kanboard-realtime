@@ -36,9 +36,9 @@ final class TicketTokenTest extends Base
         $this->container['projectUserRoleModel']->addUser($project, $this->agent, Role::PROJECT_MEMBER);
     }
 
-    private function post(?string $authorization, string $method = 'POST', array $form = [], string $ip = '203.0.113.9'): Response
+    private function post(?string $authorization, string $method = 'POST', array $form = [], string $ip = '203.0.113.9', string $forwardedFor = ''): Response
     {
-        $server = ['REQUEST_METHOD' => $method, 'REQUEST_URI' => '/realtime/ticket', 'REMOTE_ADDR' => $ip];
+        $server = ['REQUEST_METHOD' => $method, 'REQUEST_URI' => '/realtime/ticket', 'REMOTE_ADDR' => $ip, 'HTTP_X_FORWARDED_FOR' => $forwardedFor];
         if ($authorization !== null) {
             $server['HTTP_AUTHORIZATION'] = $authorization;
         }
@@ -92,10 +92,10 @@ final class TicketTokenTest extends Base
     }
 
     /** One call's json() arguments. */
-    private function answer(?string $authorization, string $ip): array
+    private function answer(?string $authorization, string $ip, string $forwardedFor = ''): array
     {
         $got = [];
-        $this->post($authorization, 'POST', [], $ip)->method('json')->willReturnCallback(static function (...$args) use (&$got) {
+        $this->post($authorization, 'POST', [], $ip, $forwardedFor)->method('json')->willReturnCallback(static function (...$args) use (&$got) {
             $got = $args;
         });
         (new TicketController($this->container))->ticket();
@@ -138,6 +138,90 @@ final class TicketTokenTest extends Base
             self::assertSame(401, $this->answer(self::basic('user-'.$i, 'wrong'), '203.0.113.9')[1]);
         }
         self::assertSame(429, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
+    }
+
+    public function testRotatingForwardedForDoesNotEscapeTheThrottle(): void
+    {
+        // Mutation: key on Kanboard's getIpAddress, which trusts the left-most X-Forwarded-For.
+        for ($i = 0; $i < TicketThrottle::IP_USER_LIMIT; ++$i) {
+            self::assertSame(401, $this->answer(self::basic('agent-a', 'guess-'.$i), '203.0.113.9', '198.51.100.'.($i + 1))[1]);
+        }
+        self::assertSame(429, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9', '198.51.100.99')[1]);
+    }
+
+    public function testIpv4MappedAndPlainAddressesShareABucket(): void
+    {
+        foreach (['::ffff:203.0.113.9', '203.0.113.9', '::ffff:203.0.113.9'] as $i => $ip) {
+            self::assertSame(401, $this->answer(self::basic('agent-a', 'guess-'.$i), $ip)[1]);
+        }
+        self::assertSame(429, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
+    }
+
+    public function testAttemptsAreChargedBeforeTheTokenIsChecked(): void
+    {
+        // A burst: the limit's worth already charged and still being verified. The next one, even with the
+        // right token, is refused before verification. Mutation: check, verify, then charge.
+        $throttle = new TicketThrottle($this->container['db']->getConnection());
+        for ($i = 0; $i < TicketThrottle::IP_USER_LIMIT; ++$i) {
+            self::assertTrue($throttle->charge('203.0.113.9', 'agent-a'));
+        }
+        self::assertSame(429, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
+        self::assertSame([], $this->hub->calls);
+    }
+
+    public function testConcurrentChargesAdmitAtMostTheLimit(): void
+    {
+        $admitted = 0;
+        for ($i = 0; $i < 20; ++$i) {
+            $admitted += (new TicketThrottle($this->container['db']->getConnection()))->charge('203.0.113.9', 'someone') ? 1 : 0;
+        }
+        self::assertSame(TicketThrottle::IP_USER_LIMIT, $admitted);
+    }
+
+    public function testSuccessfulTicketsDoNotUseTheBudget(): void
+    {
+        for ($i = 0; $i < 10; ++$i) {
+            self::assertSame(200, $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9')[1]);
+        }
+        for ($i = 0; $i < TicketThrottle::IP_USER_LIMIT; ++$i) {
+            self::assertSame(401, $this->answer(self::basic('agent-a', 'guess-'.$i), '203.0.113.9')[1]);
+        }
+    }
+
+    public function testAWebLockedUserLooksExactlyLikeAnUnknownOne(): void
+    {
+        // Mutation: refuse a locked user before charging, so it never reaches 429.
+        $this->container['userLockingModel']->lock('agent-a', 15);
+        for ($i = 0; $i <= TicketThrottle::IP_USER_LIMIT; ++$i) {
+            self::assertSame(
+                $this->answer(self::basic('ghost', 'tok-agent-a'), '203.0.113.10'),
+                $this->answer(self::basic('agent-a', 'tok-agent-a'), '203.0.113.9'),
+                "attempt $i"
+            );
+        }
+        self::assertSame([], $this->hub->calls);
+        self::assertSame(0, (int) $this->container['userLockingModel']->getFailedLogin('agent-a'));
+    }
+
+    public function testUnicodeVariantsOfAUsernameShareOneBucket(): void
+    {
+        // Mutation: key on strtolower bytes, so each variant gets fresh guesses.
+        $real = (int) (new UserModel($this->container))->create(['username' => "jos\u{e9}", 'role' => Role::APP_USER]);
+        $this->container['db']->table(UserModel::TABLE)->eq('id', $real)->update(['api_access_token' => 'tok-jose']);
+        $series = [
+            ['203.0.113.9', ["JOS\u{c9}", "jose\u{301}", "\u{ff4a}os\u{e9}"], self::basic("jos\u{e9}", 'tok-jose')],
+            ['203.0.113.10', ["GH\u{d6}ST", "gho\u{308}st", "\u{ff47}h\u{f6}st"], self::basic("gh\u{f6}st", 'x')],
+        ];
+        $answers = [];
+        foreach ($series as [$ip, $variants, $last]) {
+            $statuses = [];
+            foreach ($variants as $variant) {
+                $statuses[] = $this->answer(self::basic($variant, 'wrong'), $ip)[1];
+            }
+            $statuses[] = $this->answer($last, $ip)[1];
+            $answers[] = $statuses;
+        }
+        self::assertSame([[401, 401, 401, 429], [401, 401, 401, 429]], $answers, 'same answers whether the user exists or not');
     }
 
     public function testUnknownUserLooksExactlyLikeABadToken(): void

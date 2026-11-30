@@ -5,6 +5,7 @@ namespace Kanboard\Plugin\Realtime\Controller;
 use Kanboard\Controller\BaseController;
 use Kanboard\Core\Controller\AccessForbiddenException;
 use Kanboard\Model\UserModel;
+use Kanboard\Plugin\Realtime\Model\ClientIp;
 use Kanboard\Plugin\Realtime\Model\TicketThrottle;
 
 /**
@@ -66,17 +67,14 @@ final class TicketController extends BaseController
             return;
         }
         [$username, $token] = $credentials;
-        $ipAddress = $this->request->getIpAddress();
+        $ipAddress = ClientIp::fromRequest($this->request) ?? '';
         $throttle = new TicketThrottle($this->db->getConnection());
-        if ($throttle->blocked($ipAddress, $username)) {
+        // Charged before the token is checked; a web-locked user goes through the same path as a bad token.
+        if (!$throttle->charge($ipAddress, $username)) {
             $this->response->withHeader('Retry-After', (string) TicketThrottle::WINDOW)->json(['error' => 'Too many attempts'], 429);
             return;
         }
-        if ($this->userLockingModel->isLocked($username)) {
-            $this->response->json(['error' => 'Unauthorized'], 401);
-            return;
-        }
-        $user = $this->db->table(UserModel::TABLE)
+        $user = $this->userLockingModel->isLocked($username) ? null : $this->db->table(UserModel::TABLE)
             ->columns('id', 'role')
             ->eq('username', $username)
             ->eq('api_access_token', $token)
@@ -84,11 +82,11 @@ final class TicketController extends BaseController
             ->eq('is_active', 1)
             ->findOne();
         if (empty($user)) {
-            error_log('Kanboard: user '.self::loggable($username).' authentication failure with IP address: '.$ipAddress);
-            $throttle->fail($ipAddress, $username);
+            error_log('Kanboard: user '.self::loggable($username).' authentication failure with IP address: '.($ipAddress ?: 'Unknown'));
             $this->response->json(['error' => 'Unauthorized'], 401);
             return;
         }
+        $throttle->refund($ipAddress, $username);
         $this->mint((int) $user['id'], (string) $user['role'], []);
     }
 

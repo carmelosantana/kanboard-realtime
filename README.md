@@ -23,11 +23,18 @@ stream open: messages are queued during the request and sent after the response
 - A signed-in browser with the reusable CSRF token: the user's channel plus the
   `project:<id>` topics of their active projects (what `Assets/realtime.js` uses).
 
-A signed-in session wins over a Basic header. A bad token is logged with `error_log` for
-fail2ban and throttled per IP (5) and per IP+username (3) within a 5-minute window, below
-Kanboard's `BRUTEFORCE_LOCKDOWN`; further attempts get 429 before the token is checked. It
-never touches Kanboard's account lock or IP captcha, so a stranger cannot lock a user out of
-the web login. A user already locked by the web login stays refused.
+A signed-in session wins over a Basic header. Each token attempt is charged before the token
+is checked, per IP (5) and per IP+username (3) within a 5-minute window, below Kanboard's
+`BRUTEFORCE_LOCKDOWN`; over the limit it gets 429 untested. A valid token gives its charge
+back, so the budget counts wrong guesses. A bad token is logged with `error_log` for fail2ban.
+Nothing touches Kanboard's account lock or IP captcha, so a stranger cannot lock a user out
+of the web login. A user already locked by the web login is refused through the same path
+as a bad token. The username part of a bucket is the stored name, NFKC and case folded.
+
+The client IP is `REMOTE_ADDR`. Behind a reverse proxy, list the proxies' CIDRs in
+`TRUSTED_PROXY_CIDRS` (a `config.php` constant or environment variable, comma-separated,
+default empty; McpServer reads the same one): when `REMOTE_ADDR` is one of them,
+`X-Forwarded-For` is read right to left and the first untrusted hop is used.
 
 The browser opens the stream with the ticket in the query string (`?ticket=…`), because
 `EventSource` and `WebSocket` cannot send headers. A ticket is single-use and short-lived,
