@@ -117,4 +117,22 @@ final class HubClientTest extends Base
         self::assertGreaterThanOrEqual(3, count($log->errors()));
         self::assertStringNotContainsString('S3CRET-hub-91c', json_encode($log->records));
     }
+
+    public function testAUrlWithoutAKnownSchemeIsRefusedAndSendsNothing(): void
+    {
+        // Mutation: hand the URL to curl, which guesses http:// for "host:port".
+        foreach (['127.0.0.1:%d', 'ftp://127.0.0.1:%d', 'proxy:8080'] as $pattern) {
+            $server = stream_socket_server('tcp://127.0.0.1:0', $errno, $error);
+            $port = parse_url('tcp://'.stream_socket_get_name($server, false), PHP_URL_PORT);
+            $url = sprintf($pattern, $port);
+            $log = new RecordingLogger();
+            $client = new HubClient($url, '', $log);
+            self::assertNull($client->post('/v1/publish', ['type' => 'x'], 50), $url);
+            self::assertNull($client->post('/v1/publish', ['type' => 'x'], 50), $url);
+            self::assertFalse(@stream_socket_accept($server, 0.2), "$url: nothing was sent");
+            fclose($server);
+            self::assertCount(1, $log->errors(), "$url: logged once");
+            self::assertStringContainsString('unix://, http:// or https://', $log->errors()[0]);
+        }
+    }
 }

@@ -19,8 +19,8 @@ use Psr\Log\LoggerInterface;
 final class HubClient
 {
     private string $socket = '';
-    private string $base;
-    /** Set when the secret must not go to this URL; logged on the first post, then cleared. */
+    private string $base = '';
+    /** Set when nothing may go to this URL (no known scheme, or the secret over remote http); logged on the first post, then cleared. */
     private ?string $refusal = null;
     private bool $refused = false;
 
@@ -29,6 +29,9 @@ final class HubClient
         if (str_starts_with($url, 'unix://')) {
             $this->socket = substr($url, strlen('unix://'));
             $this->base = 'http://hub';
+        } elseif (!preg_match('#^https?://#i', $url)) {
+            $this->refused = true;
+            $this->refusal = 'Realtime: agentchat_hub_url must start with unix://, http:// or https://; sending nothing';
         } else {
             $this->base = rtrim($url, '/');
             $host = strtolower(trim((string) parse_url($this->base, PHP_URL_HOST), '[]'));
