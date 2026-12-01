@@ -1,0 +1,19 @@
+# Tests, then builds and publishes the plugin zip when a vX.Y.Z tag is pushed.
+# Managed from carmelosantana/kanboard-plugin-ci (templates/workflows/); update it with
+# scripts/sync-workflows.sh there rather than by hand.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  test:
+    uses: carmelosantana/kanboard-plugin-ci/.github/workflows/plugin-test.yml@208da22bce3ad566b5c0d1e6f7c67b9f20a2e2af # harness 2026-11-30
+  release:
+    needs: test
+    permissions:
+      contents: write
+    uses: carmelosantana/kanboard-plugin-ci/.github/workflows/plugin-release.yml@208da22bce3ad566b5c0d1e6f7c67b9f20a2e2af # harness 2026-11-30
+    with:
+      ship-docs: false

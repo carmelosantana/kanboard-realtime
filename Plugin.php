@@ -91,7 +91,7 @@ final class Plugin extends Base
 
     public function getPluginHomepage()
     {
-        return 'https://github.com/carmelosantana/kanboard-plugins';
+        return 'https://github.com/carmelosantana/kanboard-realtime';
     }
 
     public function getCompatibleVersion()
