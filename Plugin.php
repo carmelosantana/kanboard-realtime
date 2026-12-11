@@ -58,7 +58,11 @@ final class Plugin extends Base
         $this->applicationAccessMap->add('TicketController', 'ticket', Role::APP_PUBLIC);
         $this->route->addRoute('/realtime/ticket', 'TicketController', 'ticket', 'Realtime');
         $this->hook->on('template:layout:js', ['template' => 'plugins/Realtime/Assets/realtime.js']);
+        // No hub configured: no config element, so the script asks for no ticket (an unconfigured
+        // install makes no request and logs nothing in the console).
+        $container = $this->container;
         $this->template->hook->attachCallable('template:layout:bottom', 'Realtime:config', static fn () => [
+            'enabled' => $container['realtimeHub'] !== null,
             'base' => getenv('REALTIME_STREAM_BASE') ?: '/realtime',
             'mode' => getenv('REALTIME_MODE') === 'sse' ? 'sse' : 'ws',
         ]);
