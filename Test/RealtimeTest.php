@@ -99,6 +99,18 @@ final class RealtimeTest extends Base
         self::assertSame([], $this->hub->calls);
     }
 
+    public function testUnconfiguredHubRendersNoClientConfigSoThePageAsksForNoTicket(): void
+    {
+        // Mutation: render the config element whatever the hub setting (every board page then
+        // posts /realtime/ticket and logs a 503 in the console).
+        $html = fn (): string => $this->container['template']->hook->render('template:layout:bottom');
+        self::assertStringContainsString('id="realtime-config"', $html());
+
+        unset($this->container['realtimeHub']);
+        $this->container['realtimeHub'] = null;
+        self::assertStringNotContainsString('realtime-config', $html());
+    }
+
     private function request(string $method, array $form): void
     {
         unset($this->container['request'], $this->container['response']);
