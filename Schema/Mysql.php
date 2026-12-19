@@ -9,7 +9,7 @@ const VERSION = 2;
 /** Failed ticket-token attempts per IP and per IP+username (hashed bucket keys), for the pre-auth throttle. */
 function version_1(PDO $pdo): void
 {
-    $pdo->exec("CREATE TABLE realtime_auth_failures (
+    $pdo->exec("CREATE TABLE IF NOT EXISTS realtime_auth_failures (
         bucket CHAR(64) PRIMARY KEY,
         expires_at BIGINT NOT NULL,
         hits BIGINT NOT NULL,
@@ -20,7 +20,7 @@ function version_1(PDO $pdo): void
 /** In-flight ticket-token attempts: one row per reservation, so a crashed request's slot expires on its own. */
 function version_2(PDO $pdo): void
 {
-    $pdo->exec("CREATE TABLE realtime_auth_reservations (
+    $pdo->exec("CREATE TABLE IF NOT EXISTS realtime_auth_reservations (
         id CHAR(32) PRIMARY KEY,
         bucket CHAR(64) NOT NULL,
         expires_at BIGINT NOT NULL,
